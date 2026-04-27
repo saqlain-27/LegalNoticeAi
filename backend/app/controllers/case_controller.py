@@ -1,3 +1,6 @@
+import time
+from collections import defaultdict
+
 from fastapi import Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -8,6 +11,27 @@ from app.db.mongodb import get_db
 from app.schemas.case import CaseCreateRequest, CaseResponse
 from app.services.case_service import create_and_analyze_case, get_cases_by_user, get_case_by_id, delete_case
 from app.services.pdf_service import generate_legal_notice_pdf
+
+# ---------------------------------------------------------------------------
+# Simple in-process rate limiter: max 5 analyze calls per user per 60 seconds
+# ---------------------------------------------------------------------------
+_RATE_LIMIT_MAX = 5
+_RATE_LIMIT_WINDOW = 60  # seconds
+_user_call_times: dict[str, list[float]] = defaultdict(list)
+
+
+def _check_rate_limit(user_id: str) -> None:
+    now = time.monotonic()
+    window_start = now - _RATE_LIMIT_WINDOW
+    calls = _user_call_times[user_id]
+    # Drop timestamps outside the window
+    _user_call_times[user_id] = [t for t in calls if t > window_start]
+    if len(_user_call_times[user_id]) >= _RATE_LIMIT_MAX:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Rate limit exceeded. Max {_RATE_LIMIT_MAX} analyses per minute.",
+        )
+    _user_call_times[user_id].append(now)
 
 
 def _serialize(case) -> CaseResponse:
@@ -42,6 +66,7 @@ async def analyze_case(
     current_user: dict = Depends(get_current_active_user),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ) -> CaseResponse:
+    _check_rate_limit(current_user["_id"])
     case = await create_and_analyze_case(current_user["_id"], payload, db)
     return _serialize(case)
 
